@@ -8,7 +8,15 @@ const debug = Debug('transmitterWorker:debug');
 
 const Transmitter = require('xdrip-js');
 
-function startTransmitterWorker({ id, key, macAddress, displayType, sensorAddress, send, onMessage }) {
+function startTransmitterWorker({
+  id,
+  key,
+  macAddress,
+  displayType,
+  sensorAddress,
+  send,
+  onMessage,
+}) {
   const getMessages = () => new Promise((resolve) => {
     const handler = (messages) => {
       onMessage.removeListener('message', handler);
@@ -41,7 +49,6 @@ function startTransmitterWorker({ id, key, macAddress, displayType, sensorAddres
 
   return transmitter;
 }
-
 
 // Child-process entry point
 if (require.main === module) {

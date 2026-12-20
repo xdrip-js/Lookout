@@ -8,6 +8,7 @@ const error = Debug('transmitterIO:error');
 const debug = Debug('transmitterIO:debug');
 
 const _ = require('lodash');
+const { EventEmitter } = require('events');
 const calibration = require('./calibration');
 const sensorSession = require('./sensorSession');
 const rigHealth = require('./rigHealth');
@@ -16,7 +17,6 @@ const { backfillRequest } = require('./backfillRequest');
 const { WORKER_EXEC_ARGV } = require('./workerArgs');
 const xDripAPS = require('./xDripAPS')();
 
-const { EventEmitter } = require('events');
 const { startTransmitterWorker } = require('./transmitterWorker');
 
 // reading interval and derived timeouts (5 min / 6.5 min unless

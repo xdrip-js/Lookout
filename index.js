@@ -137,6 +137,11 @@ const argv = yargs
     alias: 'i',
     default: false,
   })
+  .option('single_process', {
+    boolean: true,
+    describe: 'Run transmitter worker in the same process (lower memory, no IPC)',
+    default: false,
+  })
   .option('auto_stop', {
     boolean: true,
     describe: 'Automatically stop sensor session 10 minutes prior to transmitter reported session stop time',
@@ -171,6 +176,7 @@ const options = {
   read_only: params.read_only,
   auto_stop: params.auto_stop,
   battery: params.uploader_battery,
+  single_process: params.single_process,
 };
 
 const init = async () => {
@@ -190,7 +196,11 @@ const init = async () => {
 
   // DEBUG environment variable takes precedence over verbose flag
   if (typeof process.env.DEBUG === 'undefined') {
-    Debug.enable(debugNamespaces(options.verbose));
+    const namespaces = debugNamespaces(options.verbose);
+
+    process.env.DEBUG = namespaces;
+
+    Debug.enable(namespaces);
   }
 
   // Set which device for noble to use

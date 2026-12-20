@@ -8,6 +8,7 @@ const error = Debug('transmitterIO:error');
 const debug = Debug('transmitterIO:debug');
 
 const _ = require('lodash');
+const { EventEmitter } = require('events');
 const calibration = require('./calibration');
 const sensorSession = require('./sensorSession');
 const rigHealth = require('./rigHealth');
@@ -15,6 +16,8 @@ const displaySlot = require('./displaySlot');
 const { backfillRequest } = require('./backfillRequest');
 const { WORKER_EXEC_ARGV } = require('./workerArgs');
 const xDripAPS = require('./xDripAPS')();
+
+const { startTransmitterWorker } = require('./transmitterWorker');
 
 // reading interval and derived timeouts (5 min / 6.5 min unless
 // LOOKOUT_CYCLE_SECONDS is set for a lab simulator)
@@ -1188,12 +1191,36 @@ module.exports = async (options, storage, client, fakeMeter) => {
       }
       currentDisplayType = displayType;
 
-      worker = cp.fork(
-        `${__dirname}/transmitterWorker`,
-        [id, key, macAddress, displayType ? String(displayType) : '',
-          options.sensor_address || ''],
-        workerOptions,
-      );
+      if (options.single_process && !options.sim) {
+        const channel = new EventEmitter();
+        worker = channel; // so the rest of the code can still call worker.send / worker.on
+
+        // Provide a send that the parent handlers already listen for
+        channel.send = (msg) => channel.emit('message', msg);
+
+        startTransmitterWorker({
+          id,
+          key,
+          macAddress,
+          displayType,
+          sensorAddress: options.sensor_address || null,
+          send: (m) => channel.emit('message', m),
+          onMessage: channel,
+        });
+
+        // Fake "exit" support so the existing restart logic still works
+        channel.kill = () => {
+          // optional: call transmitter.stop() / disconnect if you expose it
+          channel.emit('exit');
+        };
+      } else {
+        worker = cp.fork(
+          `${__dirname}/transmitterWorker`,
+          [id, key, macAddress, displayType ? String(displayType) : '',
+            options.sensor_address || ''],
+          workerOptions,
+        );
+      }
     }
 
     worker.on('message', async (m) => {

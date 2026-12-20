@@ -196,7 +196,11 @@ const init = async () => {
 
   // DEBUG environment variable takes precedence over verbose flag
   if (typeof process.env.DEBUG === 'undefined') {
-    Debug.enable(debugNamespaces(options.verbose));
+    const namespaces = debugNamespaces(options.verbose);
+
+    process.env.DEBUG = namespaces;
+
+    Debug.enable(namespaces);
   }
 
   // Set which device for noble to use

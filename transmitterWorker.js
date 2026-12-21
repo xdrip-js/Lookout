@@ -20,6 +20,11 @@ function startTransmitterWorker({
 }) {
   const getMessages = () => new Promise((resolve) => {
     const handler = (messages) => {
+      // The in-process channel delivers the getMessages request on the same
+      // emitter that carries the reply. Ignore that echo and wait for the array.
+      if (!Array.isArray(messages)) {
+        return;
+      }
       onMessage.removeListener('message', handler);
       resolve(messages);
     };

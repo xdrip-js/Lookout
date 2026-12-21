@@ -1198,7 +1198,7 @@ module.exports = async (options, storage, client, fakeMeter) => {
         // Provide a send that the parent handlers already listen for
         channel.send = (msg) => channel.emit('message', msg);
 
-        startTransmitterWorker({
+        const transmitter = startTransmitterWorker({
           id,
           key,
           macAddress,
@@ -1209,7 +1209,15 @@ module.exports = async (options, storage, client, fakeMeter) => {
         });
 
         // Fake "exit" support so the existing restart logic still works
-        channel.kill = () => {
+        channel.kill = async () => {
+          try {
+            if (transmitter?.shutdown) {
+              await transmitter.shutdown(); // or transmitter.btManager.shutdown()
+            }
+          } catch (err) {
+            error(`Unable to shutdown transmitter: ${err}`);
+          }
+
           // optional: call transmitter.stop() / disconnect if you expose it
           channel.emit('exit');
         };

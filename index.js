@@ -139,7 +139,7 @@ const argv = yargs
   })
   .option('single_process', {
     boolean: true,
-    describe: 'Run transmitter worker in the same process (lower memory, no IPC)',
+    describe: 'Run one long-lived transmitter in this process and scan only during each wake window',
     default: false,
   })
   .option('auto_stop', {

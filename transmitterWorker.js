@@ -16,6 +16,7 @@ function startTransmitterWorker({
   sensorAddress,
   send,
   onMessage,
+  autoStart = true,
 }) {
   const getMessages = () => new Promise((resolve) => {
     const handler = (messages) => {
@@ -33,6 +34,8 @@ function startTransmitterWorker({
     sensorAddress,
     // no saved key => next connection is a first G7 pairing; pre-warm the crypto
     warmUp: !key,
+    // false keeps this object alive so the caller can start() each wake window
+    autoStart,
   });
 
   const forward = (msg) => (data) => send({ msg, data });

@@ -41,8 +41,8 @@ module.exports = async (options, storage, client, fakeMeter) => {
   let lastBatteryRequest = null;
   let pending = [];
   let worker = null;
-  // single_process: one Transmitter for the life of this id, started again each cycle
-  let longLived = null;
+  // single_process: the Transmitter for the current wake window
+  let cycleTransmitter = null;
   let timerObj = null;
   let lastSuccessfulTxmitterCalTime = null;
   let lastSuccessfulRead = null;
@@ -1195,70 +1195,55 @@ module.exports = async (options, storage, client, fakeMeter) => {
 
       if (options.single_process && !options.sim) {
         const sensorAddress = options.sensor_address || null;
-        const sameSession = longLived
-          && longLived.id === id
-          && longLived.displayType === displayType
-          && longLived.sensorAddress === sensorAddress;
 
-        if (!sameSession) {
-          if (longLived?.transmitter?.shutdown) {
-            try {
-              await longLived.transmitter.shutdown();
-            } catch (err) {
-              error(`Unable to shutdown previous transmitter: ${err}`);
-            }
+        // Each cycle gets a new Transmitter. shutdown() closes the D-Bus
+        // session and marks the old object dead, so it must finish before
+        // the next constructor. Pass the latest saved G7 key / MAC.
+        if (cycleTransmitter?.transmitter?.shutdown) {
+          try {
+            await cycleTransmitter.transmitter.shutdown();
+          } catch (err) {
+            error(`Unable to shutdown previous transmitter: ${err}`);
           }
-
-          const channel = new EventEmitter();
-          // Provide a send that the parent handlers already listen for
-          channel.send = (msg) => channel.emit('message', msg);
-
-          const transmitter = startTransmitterWorker({
-            id,
-            key,
-            macAddress,
-            displayType,
-            sensorAddress,
-            autoStart: false,
-            send: (m) => channel.emit('message', m),
-            onMessage: channel,
-          });
-
-          longLived = {
-            transmitter,
-            channel,
-            id,
-            displayType,
-            sensorAddress,
-          };
-          log('Created long-lived transmitter');
-        } else {
-          log('Reusing long-lived transmitter');
+          cycleTransmitter = null;
         }
 
-        const { channel, transmitter } = longLived;
+        const channel = new EventEmitter();
+        // Provide a send that the parent handlers already listen for
+        channel.send = (msg) => channel.emit('message', msg);
+
+        const transmitter = startTransmitterWorker({
+          id,
+          key,
+          macAddress,
+          displayType,
+          sensorAddress,
+          autoStart: false,
+          send: (m) => channel.emit('message', m),
+          onMessage: channel,
+        });
+
+        cycleTransmitter = {
+          transmitter,
+          channel,
+        };
+        log('Created in-process transmitter');
+
         worker = channel;
         channel.ending = false;
-        channel.removeAllListeners('message');
-        channel.removeAllListeners('exit');
 
-        // Stop scanning when the wake window ends. Shut the object down only
-        // when a read is still in progress, so the next cycle can construct
-        // a fresh one instead of talking to a stuck session.
-        const endCycle = async (destroy) => {
+        // Shut the object down at the end of the wake window so the next
+        // cycle can construct a fresh Transmitter.
+        const endCycle = async () => {
           if (channel.ending) {
             return;
           }
           channel.ending = true;
 
           try {
-            if (destroy) {
-              await transmitter.shutdown();
-              if (longLived && longLived.transmitter === transmitter) {
-                longLived = null;
-              }
-            } else if (transmitter.stop) {
-              await transmitter.stop();
+            await transmitter.shutdown();
+            if (cycleTransmitter && cycleTransmitter.transmitter === transmitter) {
+              cycleTransmitter = null;
             }
           } catch (err) {
             error(`Unable to end transmitter cycle: ${err}`);
@@ -1267,16 +1252,12 @@ module.exports = async (options, storage, client, fakeMeter) => {
           channel.emit('exit');
         };
 
-        channel.kill = () => endCycle(Boolean(
-          transmitter.cycleInProgress
-          || transmitter.manager?.isConnecting
-          || transmitter.manager?.device,
-        ));
+        channel.kill = () => endCycle();
         channel.endCycle = endCycle;
 
         transmitter.start().catch((err) => {
           error(`Unable to start transmitter scan: ${err}`);
-          endCycle(false);
+          endCycle();
         });
       } else {
         worker = cp.fork(

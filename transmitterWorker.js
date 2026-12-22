@@ -39,7 +39,7 @@ function startTransmitterWorker({
     sensorAddress,
     // no saved key => next connection is a first G7 pairing; pre-warm the crypto
     warmUp: !key,
-    // false keeps this object alive so the caller can start() each wake window
+    // false lets the caller start() scanning for this wake window
     autoStart,
   });
 

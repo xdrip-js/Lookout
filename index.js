@@ -139,7 +139,7 @@ const argv = yargs
   })
   .option('single_process', {
     boolean: true,
-    describe: 'Run one long-lived transmitter in this process and scan only during each wake window',
+    describe: 'Run the transmitter in this process and scan only during each wake window',
     default: false,
   })
   .option('auto_stop', {

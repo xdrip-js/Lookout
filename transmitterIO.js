@@ -8,6 +8,7 @@ const error = Debug('transmitterIO:error');
 const debug = Debug('transmitterIO:debug');
 
 const _ = require('lodash');
+const { EventEmitter } = require('events');
 const calibration = require('./calibration');
 const sensorSession = require('./sensorSession');
 const rigHealth = require('./rigHealth');
@@ -15,6 +16,8 @@ const displaySlot = require('./displaySlot');
 const { backfillRequest } = require('./backfillRequest');
 const { WORKER_EXEC_ARGV } = require('./workerArgs');
 const xDripAPS = require('./xDripAPS')();
+
+const { startTransmitterWorker } = require('./transmitterWorker');
 
 // reading interval and derived timeouts (5 min / 6.5 min unless
 // LOOKOUT_CYCLE_SECONDS is set for a lab simulator)
@@ -38,6 +41,8 @@ module.exports = async (options, storage, client, fakeMeter) => {
   let lastBatteryRequest = null;
   let pending = [];
   let worker = null;
+  // single_process: the Transmitter for the current wake window
+  let cycleTransmitter = null;
   let timerObj = null;
   let lastSuccessfulTxmitterCalTime = null;
   let lastSuccessfulRead = null;
@@ -1188,12 +1193,80 @@ module.exports = async (options, storage, client, fakeMeter) => {
       }
       currentDisplayType = displayType;
 
-      worker = cp.fork(
-        `${__dirname}/transmitterWorker`,
-        [id, key, macAddress, displayType ? String(displayType) : '',
-          options.sensor_address || ''],
-        workerOptions,
-      );
+      if (options.single_process && !options.sim) {
+        const sensorAddress = options.sensor_address || null;
+
+        // Each cycle gets a new Transmitter. shutdown() closes the D-Bus
+        // session and marks the old object dead, so it must finish before
+        // the next constructor. Pass the latest saved G7 key / MAC.
+        if (cycleTransmitter?.transmitter?.shutdown) {
+          try {
+            await cycleTransmitter.transmitter.shutdown();
+          } catch (err) {
+            error(`Unable to shutdown previous transmitter: ${err}`);
+          }
+          cycleTransmitter = null;
+        }
+
+        const channel = new EventEmitter();
+        // Provide a send that the parent handlers already listen for
+        channel.send = (msg) => channel.emit('message', msg);
+
+        const transmitter = startTransmitterWorker({
+          id,
+          key,
+          macAddress,
+          displayType,
+          sensorAddress,
+          autoStart: false,
+          send: (m) => channel.emit('message', m),
+          onMessage: channel,
+        });
+
+        cycleTransmitter = {
+          transmitter,
+          channel,
+        };
+        log('Created in-process transmitter');
+
+        worker = channel;
+        channel.ending = false;
+
+        // Shut the object down at the end of the wake window so the next
+        // cycle can construct a fresh Transmitter.
+        const endCycle = async () => {
+          if (channel.ending) {
+            return;
+          }
+          channel.ending = true;
+
+          try {
+            await transmitter.shutdown();
+            if (cycleTransmitter && cycleTransmitter.transmitter === transmitter) {
+              cycleTransmitter = null;
+            }
+          } catch (err) {
+            error(`Unable to end transmitter cycle: ${err}`);
+          }
+
+          channel.emit('exit');
+        };
+
+        channel.kill = () => endCycle();
+        channel.endCycle = endCycle;
+
+        transmitter.start().catch((err) => {
+          error(`Unable to start transmitter scan: ${err}`);
+          endCycle();
+        });
+      } else {
+        worker = cp.fork(
+          `${__dirname}/transmitterWorker`,
+          [id, key, macAddress, displayType ? String(displayType) : '',
+            options.sensor_address || ''],
+          workerOptions,
+        );
+      }
     }
 
     worker.on('message', async (m) => {
@@ -1318,6 +1391,11 @@ module.exports = async (options, storage, client, fakeMeter) => {
         txFailedReads += 1;
       } else if (m.msg === 'backfillData') {
         processBackfillData(m.data);
+      } else if (m.msg === 'disconnect') {
+        log('Transmitter cycle complete');
+        if (worker?.endCycle) {
+          worker.endCycle(false);
+        }
       } else if (m.msg === 'sensorKey') {
         sensorKey = m.data;
 

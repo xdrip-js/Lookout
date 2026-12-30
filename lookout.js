@@ -18,11 +18,15 @@ const argv = yargs
       required: true,
     });
   })
-  .command('id <id>', 'Set transmitter ID', (yargsp) => {
+  .command('id <id> [pinned_address]', 'Set transmitter ID', (yargsp) => {
     yargsp.positional('id', {
       describe: 'transmitter serial number',
       type: 'string',
       required: true,
+    });
+    yargsp.positional('pinned_address', {
+      describe: 'optional pinned BLE address (MAC)',
+      type: 'string',
     });
   })
   .command('meterid <meterid>', 'Set fake meter ID', (yargsp) => {
@@ -68,11 +72,15 @@ const validTxId = (id) => {
 
   const prefix = id.substr(0, 1);
 
-  if (id.length !== 6 || (prefix !== '8' && prefix !== '4')) {
-    return false;
+  if (id.length === 6 && (prefix === '8' || prefix === '4')) {
+    return true;
   }
 
-  return true;
+  if (id.length === 4 && !Number.isNaN(id) && !Number.isNaN(parseInt(id, 10))) {
+    return true;
+  }
+
+  return false;
 };
 
 const processGlucose = (glucose) => {
@@ -88,7 +96,7 @@ const processGlucose = (glucose) => {
   let sgv = glucose.glucose;
 
   if (params.mmol) {
-    sgv = Math.round(sgv / 18 * 10) / 10;
+    sgv = Math.round((sgv / 18) * 10) / 10;
   }
 
   console.log(`          glucose: ${sgv}`);
@@ -159,7 +167,7 @@ const processCommand = async (command) => {
   } else if (command === 'id') {
     if (validTxId(params.id)) {
       sendCmd = 'id';
-      sendArg = params.id;
+      sendArg = { id: params.id, pinned_address: params.pinned_address };
     } else {
       console.log(`ERROR: Invalid Transmitter Id: ${params.id}`);
     }

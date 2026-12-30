@@ -9,6 +9,7 @@ const error = Debug('Lookout:error');
 
 const yargs = require('yargs');
 const storage = require('./storage');
+const debugNamespaces = require('./debugNamespaces');
 const syncNS = require('./syncNS');
 const FakeMeter = require('./fakemeter');
 const TransmitterIO = require('./transmitterIO');
@@ -19,18 +20,27 @@ const MAX_LSR_PAIRS = 10;
 const MAX_LSR_PAIRS_AGE = 6; // days
 
 const argv = yargs
-  .usage('$0 [--extend_sensor] [--expired_cal] [--port <port>] [--openaps <directory>] [--sim] [--fakemeter] [--offline_fakemeter] [--no_nightscout] [--include_mode] [--alternate] [--read_only] [--hci <interface>] [--openaps <directory>] [--no_nightscout]')
+  .usage('$0 [--extend_sensor] [--expired_cal] [--port <port>] [--openaps <directory>] [--sim] [--fakemeter] [--offline_fakemeter] [--no_nightscout] [--include_mode] [--display_type watch(default)|phone|medical ] [--read_only] [--hci <interface>] [--openaps <directory>] [--no_nightscout] [--uploader_battery] [--sensor_address <bt-address.]')
   .option('extend_sensor', {
     boolean: true,
     describe: 'Enables extended sensor session mode',
     alias: 'e',
     default: false,
   })
-  .option('alternate', {
+  .option('display_type', {
+    string: true,
+    describe: 'G7 sensor slot to use: watch (default), phone, or medical',
+    default: '',
+  })
+  .option('force_medical_slot', {
     boolean: true,
-    describe: 'Enable Alternate Bluetooth Channel',
-    alias: 'c',
+    describe: 'Allow the G7 medical slot (used by a receiver or a pump such as Omnipod 5)',
     default: false,
+  })
+  .option('sensor_address', {
+    string: true,
+    describe: 'Only connect to the G7 with this Bluetooth address (never pair with other sensors nearby)',
+    default: '',
   })
   .option('read_only', {
     boolean: true,
@@ -86,10 +96,21 @@ const argv = yargs
     alias: 'd',
     default: '/root/myopenaps',
   })
+  .option('no_xdripaps', {
+    boolean: true,
+    describe: 'Do not post readings to a local OpenAPS xDripAPS server (127.0.0.1:5000)',
+    default: false,
+  })
   .option('no_nightscout', {
     boolean: true,
     describe: 'Disable Nightscout interaction',
     alias: 'n',
+    default: false,
+  })
+  .option('uploader_battery', {
+    boolean: true,
+    describe: 'Collect Edison battery status and send to Nightscout',
+    alias: 'b',
     default: false,
   })
   .option('min_lsr_pairs', {
@@ -116,6 +137,11 @@ const argv = yargs
     alias: 'i',
     default: false,
   })
+  .option('single_process', {
+    boolean: true,
+    describe: 'Run the transmitter in this process and scan only during each wake window',
+    default: false,
+  })
   .option('auto_stop', {
     boolean: true,
     describe: 'Automatically stop sensor session 10 minutes prior to transmitter reported session stop time',
@@ -138,20 +164,30 @@ const options = {
   offline_fakemeter: params.offline_fakemeter,
   verbose: params.verbose,
   nightscout: !params.no_nightscout,
+  xdripaps: !params.no_xdripaps,
   min_lsr_pairs: params.min_lsr_pairs,
   max_lsr_pairs: params.max_lsr_pairs,
   max_lsr_pairs_age: params.max_lsr_pairs_age,
   include_mode: params.include_mode,
   hci: params.hci,
-  alternate_bt_channel: params.alternate,
+  display_type: params.display_type,
+  force_medical_slot: params.force_medical_slot,
+  sensor_address: params.sensor_address,
   read_only: params.read_only,
   auto_stop: params.auto_stop,
+  battery: params.uploader_battery,
+  single_process: params.single_process,
 };
 
 const init = async () => {
-  let lookoutDebug = 'Lookout:*,calcStats:*,calibration:*,clientIO:*,fakemeter:*,loopIO:*';
-  lookoutDebug += ',pumpIO:*,storageLock:*,syncNS:*,transmitterIO:*,transmitterWorker:*';
-  lookoutDebug += ',xDripAPS:*,transmitter,smp,bluetooth-manager';
+  // Make GC more aggressive
+  if (global?.gc) {
+    global.gc();
+  }
+
+  setInterval(() => {
+    if (global.gc) global.gc();
+  }, 8000); // Force GC every 8 seconds
 
   // Disable hangup signal so we don't terminate unexpectedly
   process.on('SIGHUP', (signal) => {
@@ -160,15 +196,11 @@ const init = async () => {
 
   // DEBUG environment variable takes precedence over verbose flag
   if (typeof process.env.DEBUG === 'undefined') {
-    if (options.verbose === 0) {
-      Debug.enable(`${lookoutDebug},-*:debug`);
-    } else if (options.verbose === 1) {
-      Debug.enable(lookoutDebug);
-    } else if (options.verbose === 2) {
-      Debug.enable(`${lookoutDebug},signaling,bindings,acl-att-stream,att,gap`);
-    } else {
-      Debug.enable('*,*:*');
-    }
+    const namespaces = debugNamespaces(options.verbose);
+
+    process.env.DEBUG = namespaces;
+
+    Debug.enable(namespaces);
   }
 
   // Set which device for noble to use

@@ -1,6 +1,8 @@
 // const http = require("http");
 const os = require('os');
 const request = require('request');
+const fs = require('fs');
+
 const requestPromise = require('request-promise-native');
 const moment = require('moment');
 
@@ -50,10 +52,11 @@ const convertEntryToNS = (glucose) => {
     noise: glucose.nsNoise,
     trend: glucose.trend,
     glucose: sgv,
+    state: glucose.state,
   };
 };
 
-const convertEntryToxDrip = glucose => ({
+const convertEntryToxDrip = (glucose) => ({
   readDateMills: glucose.date,
   readDate: glucose.dateString,
   filtered: glucose.filtered,
@@ -63,7 +66,6 @@ const convertEntryToxDrip = glucose => ({
   trend: glucose.trend,
   glucose: glucose.glucose,
 });
-
 
 const postToXdrip = (entry) => {
   const secret = process.env.API_SECRET;
@@ -312,8 +314,12 @@ const queryBGChecksSince = (startTime) => {
   const secret = process.env.API_SECRET;
   let nsUrl = `${process.env.NIGHTSCOUT_HOST}/api/v1/treatments.json?`;
 
+  // No sensor start/stop known yet (e.g. a G7 on a fresh Nightscout): look
+  // back a day rather than failing.
+  const since = startTime ? moment(startTime) : moment().subtract(24, 'hours');
+
   // time format needs to match the output of 'date -d "3 hours ago" -Iminutes -u'
-  const nsQuery = `find[eventType][$regex]=Check&find[created_at][$gte]=${startTime.format()}`;
+  const nsQuery = `find[eventType][$regex]=Check&find[created_at][$gte]=${since.format()}`;
 
   const nsHeaders = {
     'Content-Type': 'application/json',
@@ -338,7 +344,7 @@ const queryBGChecksSince = (startTime) => {
   return requestPromise(optionsNS);
 };
 
-const convertBGCheck = BGCheck => [{
+const convertBGCheck = (BGCheck) => [{
   enteredBy: `xdripjs://${os.hostname()}`,
   eventType: 'BG Check',
   glucose: BGCheck.glucose,
@@ -440,7 +446,9 @@ module.exports = () => ({
     });
   },
 
-  postStatus: (txId, sgv, txStatus, cal, lastTxmitterCalTime) => {
+  postStatus: (txId, sgv, txStatus, cal, lastTxmitterCalTime, sendBattery) => {
+    const batteryStatusFile = `${process.env.HOME}/myopenaps/monitor/edison-battery.json`;
+
     const entry = [{
       device: `xdripjs://${os.hostname()}`,
       xdripjs: {
@@ -473,13 +481,19 @@ module.exports = () => ({
       created_at: moment().utc().format(),
     }];
 
+    if (sendBattery) {
+      const batteryStatus = JSON.parse(fs.readFileSync(batteryStatusFile));
+
+      entry.uploader = batteryStatus || null;
+    }
+
     const secret = process.env.API_SECRET;
     let nsUrl = `${process.env.NIGHTSCOUT_HOST}/api/v1/devicestatus.json`;
     const nsHeaders = {
       'Content-Type': 'application/json',
     };
 
-    if (secret.startsWith('token=')) {
+    if (secret?.startsWith('token=')) {
       nsUrl = `${nsUrl}?${secret}`;
     } else {
       nsHeaders['API-SECRET'] = secret;
@@ -648,17 +662,15 @@ module.exports = () => ({
     return formattedCal;
   },
 
-  latestSGVs: async numResults => queryLatestSGVs(numResults),
+  latestSGVs: queryLatestSGVs,
 
-  SGVsSince: async (startTime, numResults) => querySGVsSince(startTime, numResults),
+  SGVsSince: querySGVsSince,
 
-  SGVsBefore: async (startTime, numResults) => querySGVsBefore(startTime, numResults),
+  SGVsBefore: querySGVsBefore,
 
-  SGVsBetween: async (startTime, endTime, numResults) => querySGVsBetween(
-    startTime, endTime, numResults,
-  ),
+  SGVsBetween: querySGVsBetween,
 
-  BGChecksSince: async startTime => queryBGChecksSince(startTime),
+  BGChecksSince: queryBGChecksSince,
 
   latestEvent: async (type) => {
     let nsEvent = null;
@@ -679,15 +691,7 @@ module.exports = () => ({
     return nsEvent;
   },
 
-  convertEntryToNS: (glucose) => {
-    const retVal = convertEntryToNS(glucose);
+  convertEntryToNS,
 
-    return retVal;
-  },
-
-  convertEntryToxDrip: (glucose) => {
-    const retVal = convertEntryToxDrip(glucose);
-
-    return retVal;
-  },
+  convertEntryToxDrip,
 });

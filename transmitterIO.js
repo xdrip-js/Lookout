@@ -8,17 +8,41 @@ const error = Debug('transmitterIO:error');
 const debug = Debug('transmitterIO:debug');
 
 const _ = require('lodash');
+const { EventEmitter } = require('events');
 const calibration = require('./calibration');
+const sensorSession = require('./sensorSession');
+const rigHealth = require('./rigHealth');
+const displaySlot = require('./displaySlot');
+const { backfillRequest } = require('./backfillRequest');
+const { WORKER_EXEC_ARGV } = require('./workerArgs');
 const xDripAPS = require('./xDripAPS')();
+
+const { startTransmitterWorker } = require('./transmitterWorker');
+
+// reading interval and derived timeouts (5 min / 6.5 min unless
+// LOOKOUT_CYCLE_SECONDS is set for a lab simulator)
+const { timing } = require('./cycle');
+const { postToLocalXdrip } = require('./rigOutputs');
+
+const FIVE_MINUTES = timing.cycleMs;
+const RESTART_LISTEN_TIME = timing.workerTimeoutMs;
 
 module.exports = async (options, storage, client, fakeMeter) => {
   let txId;
-  let txAddress = null;
+  let sensorKey;
   let txFailedReads = 0;
   let txStatus = null;
   let txFirmware = null;
+  // G7 session length (incl. grace) reported by the sensor; distinguishes 10/15-day
+  let txSessionLengthSeconds = null;
+  // G7 display slot the current worker uses (for failure hints)
+  let currentDisplayType = null;
+  // when BatteryStatus was last queued (it may never be answered)
+  let lastBatteryRequest = null;
   let pending = [];
   let worker = null;
+  // single_process: the Transmitter for the current wake window
+  let cycleTransmitter = null;
   let timerObj = null;
   let lastSuccessfulTxmitterCalTime = null;
   let lastSuccessfulRead = null;
@@ -30,18 +54,10 @@ module.exports = async (options, storage, client, fakeMeter) => {
     return false;
   };
 
-  const sessionLength = () => {
-    // G6s are 10 days
-    if (txId.substr(0, 1) === '8') {
-      return 10 * 24 * 60;
-    }
-
-    // default to G5's 7 days
-    return 7 * 24 * 60;
-  };
+  const sessionLength = () => sensorSession.sessionLengthMinutes(txId, txSessionLengthSeconds);
 
   const autoStopSession = (glucoseHist) => {
-    if (!options.auto_stop || (glucoseHist.length === 0)) {
+    if (!options.auto_stop || (glucoseHist.length === 0) || !sensorSession.canStopSession(txId)) {
       return false;
     }
 
@@ -85,7 +101,8 @@ module.exports = async (options, storage, client, fakeMeter) => {
       }
 
       if (msg.type === 'BatteryStatus') {
-        if (haveBatteryStatus) {
+        // informational: try it on one connection only, don't retry each cycle
+        if (haveBatteryStatus || (Date.now() - msg.date) > 2 * FIVE_MINUTES) {
           return false;
         }
 
@@ -118,19 +135,19 @@ module.exports = async (options, storage, client, fakeMeter) => {
       for (let i = 1; i < rigSGVs.length; i += 1) {
         // Add 1 minute to gapStart and subtract 1 minute from gapEnd to prevent duplicats
         const gap = {
-          gapStart: moment(prevTime + 60000),
-          gapEnd: moment(rigSGVs[i].readDateMills - 60000),
+          gapStart: moment(prevTime + timing.gapMarginMs),
+          gapEnd: moment(rigSGVs[i].readDateMills - timing.gapMarginMs),
         };
-        if ((rigSGVs[i].readDateMills - prevTime) > 6 * 60000) {
+        if ((rigSGVs[i].readDateMills - prevTime) > timing.gapMs) {
           rigGaps.push(gap);
         }
 
         prevTime = rigSGVs[i].readDateMills;
       }
 
-      if ((now - prevTime) > 6 * 60000) {
+      if ((now - prevTime) > timing.gapMs) {
         // Add 1 minute to gapStart to prevent duplicats
-        rigGaps.push({ gapStart: moment(prevTime + 60000), gapEnd: moment(now) });
+        rigGaps.push({ gapStart: moment(prevTime + timing.gapMarginMs), gapEnd: moment(now) });
       }
     } else {
       // Add 1 minute to gapStart to prevent duplicats
@@ -148,31 +165,6 @@ module.exports = async (options, storage, client, fakeMeter) => {
     }
 
     return null;
-  };
-
-  const removeBTDevice = (btName) => {
-    cp.exec(`bt-device -a hci${options.hci} -r ${btName}`, (err, stdout, stderr) => {
-      if (err) {
-        debug(`Unable to remove BT Device: ${btName} - ${err}`);
-        return;
-      }
-
-      log(`Removed BT Device: ${btName}`);
-      debug(`stdout: ${stdout}`);
-      debug(`stderr: ${stderr}`);
-    });
-  };
-
-  const removeBTDevices = () => {
-    const btName = `Dexcom${txId.slice(-2)}`;
-
-    removeBTDevice(btName);
-
-    if (txAddress) {
-      const btAddressName = txAddress.split(':').join('-').toUpperCase();
-
-      removeBTDevice(btAddressName);
-    }
   };
 
   // Return true if there is no SGV or the most recent SGV was received from transmitter
@@ -228,7 +220,7 @@ module.exports = async (options, storage, client, fakeMeter) => {
     let stopWhen = stopTime || now;
 
     // if the commanded stop time is older than 2 hours, use current time - 120 minutes
-    if (stopTime.diff(now, 'minutes') > 132) {
+    if (stopTime?.diff(now, 'minutes') > 132) {
       stopWhen = moment(now.valueOf() - 120 * 60000);
     }
 
@@ -262,27 +254,23 @@ module.exports = async (options, storage, client, fakeMeter) => {
   // Checks whether the current sensor session should end based on
   // the latest sensor stop and sensor insert records.
   const checkSensorSession = async (sensorInsert, sensorStop, bgChecks, sgv) => {
-    let sessionStart = 0;
-    let sensorStartDelta = 0;
-    let sensorStopDelta = 0;
+    let sessionStart = null;
     let reason = null;
     const txmitterInSession = transmitterInSession(sgv);
 
     if (txmitterInSession) {
       // this is only true if we are the controlling rig AND the transmitter has an active session
       sessionStart = moment(sgv.sessionStartDate);
-
-      // Give 6 minutes extra time
-      sensorStartDelta = sensorInsert
-        ? (sensorInsert.valueOf() - sessionStart.valueOf() - 6 * 60000) : 0;
-
-      sensorStopDelta = sensorStop ? (sensorStop.valueOf() - sessionStart.valueOf()) : 0;
     }
 
-    if (txmitterInSession && (sensorStartDelta > 0 || sensorStopDelta > 0)) {
+    const stopReason = sensorSession.nsStopReason({
+      txId, sessionStart, sensorInsert, sensorStop,
+    });
+
+    if (txmitterInSession && stopReason) {
       // give a 2 hour play between the sensor insert record
       // and the session start date from the transmitter
-      if (sensorStartDelta > 0) {
+      if (stopReason === 'insert') {
         reason = '\n===================================='
           + `\nSensor Insert, ${sensorInsert.format()}, is after Sensor Start, ${sessionStart.format()}`
           + '\nStopping Sensor Session'
@@ -309,7 +297,11 @@ module.exports = async (options, storage, client, fakeMeter) => {
       }
 
       const haveValidCal = await calibration.validateCalibration(
-        options, storage, sensorInsert, sensorStop, latestBgCheckTime,
+        options,
+        storage,
+        sensorInsert,
+        sensorStop,
+        latestBgCheckTime,
       );
 
       if (haveCal && !haveValidCal) {
@@ -347,11 +339,13 @@ module.exports = async (options, storage, client, fakeMeter) => {
     if (!inSensorSession(sgv)) {
       // Only enter a sensorStart if we aren't
       // in either a transmitter session, extend session, or expired session
-      await storage.setEvent('sensorStart',
+      await storage.setEvent(
+        'sensorStart',
         {
           date: moment(),
           notes: reason,
-        })
+        },
+      )
         .catch((err) => {
           error(`Error setting rig sensorStart: ${err}`);
         });
@@ -385,7 +379,8 @@ module.exports = async (options, storage, client, fakeMeter) => {
       await fakeMeter.glucose(sgv.glucose);
     }
 
-    xDripAPS.post(sgv, sendToXdrip, options.nightscout && !options.read_only);
+    const toNS = options.nightscout && !options.read_only;
+    xDripAPS.post(sgv, postToLocalXdrip(options, sendToXdrip), toNS);
   };
 
   const sendCGMStatus = async (sgv, bgChecks) => {
@@ -398,7 +393,7 @@ module.exports = async (options, storage, client, fakeMeter) => {
     const activeCal = await calibration.getActiveCal(options, storage);
 
     if (options.nightscout) {
-      xDripAPS.postStatus(txId, sgv, txStatus, activeCal, latestBGCheckTime);
+      xDripAPS.postStatus(txId, sgv, txStatus, activeCal, latestBGCheckTime, options.battery);
     }
   };
 
@@ -527,6 +522,30 @@ module.exports = async (options, storage, client, fakeMeter) => {
         break;
       case 0x16:
         state = 'Sensor Failed Start';
+        break;
+      case 0x17:
+        state = 'Sensor Failed Start2';
+        break;
+      case 0x18:
+        state = 'Sensor Expired';
+        break;
+      case 0x19:
+        state = 'Sensor Failed 7';
+        break;
+      case 0x1A:
+        state = 'Sensor Stopped 2';
+        break;
+      case 0x1B:
+        state = 'Sensor Failed 8';
+        break;
+      case 0x1C:
+        state = 'Sensor Failed 9';
+        break;
+      case 0x1D:
+        state = 'Sensor Failed 10';
+        break;
+      case 0x1E:
+        state = 'Sensor Failed 11';
         break;
       case 0x80:
         state = 'Calibration State - Start';
@@ -716,6 +735,8 @@ module.exports = async (options, storage, client, fakeMeter) => {
 
   const processNewGlucose = async (newSgv, startingSession) => {
     let glucoseHist = null;
+    let sensorInsertDate = null;
+    let sensorStopDate = null;
     let sendSGV = true;
 
     let sgv = _.cloneDeep(newSgv);
@@ -776,6 +797,10 @@ module.exports = async (options, storage, client, fakeMeter) => {
       }
     }
 
+    if (sensorInsert) {
+      sensorInsertDate = sensorInsert.date;
+    }
+
     const sensorStop = await storage.getEvent('sensorStop')
       .catch((err) => {
         error(`Error getting rig sensorStop: ${err}`);
@@ -783,6 +808,7 @@ module.exports = async (options, storage, client, fakeMeter) => {
 
     if (sensorStop) {
       debug(`SyncNS Rig sensor stop - date: ${sensorStop.date.format()}`);
+      sensorStopDate = sensorStop.date;
     }
 
     await storage.lock();
@@ -794,7 +820,7 @@ module.exports = async (options, storage, client, fakeMeter) => {
         error(`Error getting bgChecks: ${err}`);
       });
 
-    await checkSensorSession(sensorInsert.date, sensorStop.date, bgChecks, sgv);
+    await checkSensorSession(sensorInsertDate, sensorStopDate, bgChecks, sgv);
 
     glucoseHist = await storage.getArray('glucoseHist')
       .catch((err) => {
@@ -802,7 +828,12 @@ module.exports = async (options, storage, client, fakeMeter) => {
       });
 
     sgv = await calibration.calibrateGlucose(
-      storage, options, sensorInsert.date, sensorStop.date, glucoseHist, sgv,
+      storage,
+      options,
+      sensorInsertDate,
+      sensorStopDate,
+      glucoseHist,
+      sgv,
     );
 
     if (sgv.inExtendedSession) {
@@ -846,7 +877,8 @@ module.exports = async (options, storage, client, fakeMeter) => {
     if (glucoseHist.length > 0) {
       const prevSgv = await getGlucose();
 
-      if ((!prevSgv || (sgv.state !== prevSgv.state)) && options.nightscout) {
+      // Only test if there is a validate state in the prevSgv
+      if ((!prevSgv || (prevSgv.state && (sgv.state !== prevSgv.state))) && options.nightscout) {
         xDripAPS.postAnnouncement(`Sensor: ${sgv.stateString}`);
       } else if (startingSession && sgv.state !== 0x02) {
         xDripAPS.postAnnouncement(`Unable to Start Session: ${sgv.stateString} should have been 'Warmup'`);
@@ -889,7 +921,7 @@ module.exports = async (options, storage, client, fakeMeter) => {
       glucose: calData.glucose,
     };
 
-    log(`Last calibration: ${Math.round((Date.now() - newCal.dateMills) / 1000 / 60 / 60 * 10) / 10} hours ago, ${newCal.glucose} mg/dL`);
+    log(`Last calibration: ${Math.round(((Date.now() - newCal.dateMills) / 1000 / 60 / 60) * 10) / 10} hours ago, ${newCal.glucose} mg/dL`);
 
     if (newCal.glucose > 400 || newCal.glucose < 20) {
       log('Txmitter Last Calibration Data glucose out of range - ignoring');
@@ -1045,7 +1077,8 @@ module.exports = async (options, storage, client, fakeMeter) => {
 
             glucoseHist.push(newSGV);
 
-            xDripAPS.post(newSGV, true, options.nightscout && !options.read_only);
+            const toNS = options.nightscout && !options.read_only;
+            xDripAPS.post(newSGV, postToLocalXdrip(options, true), toNS);
           }
         });
       }
@@ -1132,9 +1165,6 @@ module.exports = async (options, storage, client, fakeMeter) => {
     let startingSession = false;
     let stoppingSession = false;
 
-    // Remove the BT device so it starts from scratch
-    removeBTDevices();
-
     if (options.sim) {
       let prevGlucose = await getGlucose();
 
@@ -1142,23 +1172,119 @@ module.exports = async (options, storage, client, fakeMeter) => {
 
       worker = cp.fork(`${__dirname}/transmitterSimulator`, [prevGlucose], { });
     } else {
-      const workerOptions = { };
-      const btChannel = options.alternate_bt_channel ? '1' : '0';
+      // own Node flags: the launcher's tiny heap makes the G7 crypto ~2x slower
+      const workerOptions = { execArgv: WORKER_EXEC_ARGV };
+      const key = sensorKey?.key || '';
+      const macAddress = sensorKey?.address || '';
 
-      worker = cp.fork(`${__dirname}/transmitterWorker`, [id, btChannel], workerOptions);
+      let displayType;
+      try {
+        displayType = displaySlot.resolveDisplayType({
+          txId: id,
+          displayType: options.display_type,
+          forceMedical: options.force_medical_slot,
+        });
+      } catch (err) {
+        error(`Not starting transmitter worker: ${err.message}`);
+        return;
+      }
+      if (displayType) {
+        log(`Using G7 display slot ${displayType}`);
+      }
+      currentDisplayType = displayType;
+
+      if (options.single_process && !options.sim) {
+        const sensorAddress = options.sensor_address || null;
+
+        // Each cycle gets a new Transmitter. shutdown() closes the D-Bus
+        // session and marks the old object dead, so it must finish before
+        // the next constructor. Pass the latest saved G7 key / MAC.
+        if (cycleTransmitter?.transmitter?.shutdown) {
+          try {
+            await cycleTransmitter.transmitter.shutdown();
+          } catch (err) {
+            error(`Unable to shutdown previous transmitter: ${err}`);
+          }
+          cycleTransmitter = null;
+        }
+
+        const channel = new EventEmitter();
+        // Provide a send that the parent handlers already listen for
+        channel.send = (msg) => channel.emit('message', msg);
+
+        const transmitter = startTransmitterWorker({
+          id,
+          key,
+          macAddress,
+          displayType,
+          sensorAddress,
+          autoStart: false,
+          send: (m) => channel.emit('message', m),
+          onMessage: channel,
+        });
+
+        cycleTransmitter = {
+          transmitter,
+          channel,
+        };
+        log('Created in-process transmitter');
+
+        worker = channel;
+        channel.ending = false;
+
+        // Shut the object down at the end of the wake window so the next
+        // cycle can construct a fresh Transmitter.
+        const endCycle = async () => {
+          if (channel.ending) {
+            return;
+          }
+          channel.ending = true;
+
+          try {
+            await transmitter.shutdown();
+            if (cycleTransmitter && cycleTransmitter.transmitter === transmitter) {
+              cycleTransmitter = null;
+            }
+          } catch (err) {
+            error(`Unable to end transmitter cycle: ${err}`);
+          }
+
+          channel.emit('exit');
+        };
+
+        channel.kill = () => endCycle();
+        channel.endCycle = endCycle;
+
+        transmitter.start().catch((err) => {
+          error(`Unable to start transmitter scan: ${err}`);
+          endCycle();
+        });
+      } else {
+        worker = cp.fork(
+          `${__dirname}/transmitterWorker`,
+          [id, key, macAddress, displayType ? String(displayType) : '',
+            options.sensor_address || ''],
+          workerOptions,
+        );
+      }
     }
 
     worker.on('message', async (m) => {
       let pendingCalTime;
 
       if (m.msg === 'getMessages') {
-        if (!txStatus || (moment().diff(txStatus.timestamp, 'minutes') > 25)) {
+        if (sensorSession.batteryRequestDue({
+          statusTime: txStatus ? txStatus.timestamp.valueOf() : null,
+          lastRequestTime: lastBatteryRequest,
+          now: Date.now(),
+        })) {
+          lastBatteryRequest = Date.now();
           pending.push({ type: 'BatteryStatus', date: moment().valueOf() });
         }
 
         pendingCalTime = await calibrateFromNS();
 
-        if (!txFirmware) {
+        if (!txFirmware && !txSessionLengthSeconds) {
           pending.push({ type: 'VersionRequest', date: moment().valueOf() });
         }
 
@@ -1167,33 +1293,19 @@ module.exports = async (options, storage, client, fakeMeter) => {
         const glucoseHist = await storage.getArray('glucoseHist');
         const gaps = sgvGaps(glucoseHist);
 
-        let minGapDate = null;
-        let maxGapDate = null;
-        const now = moment();
-
-        _.each(gaps, (gap) => {
-          if ((now.diff(gap.gapStart, 'minutes') < 120) && (!minGapDate || (minGapDate.diff(gap.gapStart) < 0))) {
-            minGapDate = gap.gapStart;
-          }
-
-          if (!maxGapDate || (maxGapDate.diff(gap.gapEnd) < 0)) {
-            maxGapDate = gap.gapEnd;
-          }
+        const backfill = backfillRequest({
+          gaps,
+          now: moment(),
+          inSession: Boolean(glucoseHist && glucoseHist.length
+            && transmitterInSession(glucoseHist[glucoseHist.length - 1])),
+          hasHistory: Boolean(glucoseHist && glucoseHist.length),
+          cycleMs: FIVE_MINUTES,
         });
-
-        // don't ask for a backfill of the reading glucose reading about to receive
-        if (Math.abs(now.diff(maxGapDate, 'minutes')) < 1) {
-          maxGapDate.subtract(2, 'minutes');
-        }
-
-        if ((minGapDate !== null) && glucoseHist
-          && transmitterInSession(glucoseHist[glucoseHist.length - 1])) {
-          log(`Requesting backfill - start: ${minGapDate.format()} end: ${maxGapDate.format()}`);
-          pending.push({ type: 'Backfill', date: minGapDate.valueOf(), endDate: maxGapDate.valueOf() });
-        } else if ((minGapDate !== null) && glucoseHist) {
-          log('Not requesting backfill - transmitter not in session');
-        } else if (minGapDate !== null) {
-          log('Not requesting backfill - no glucose history');
+        if (backfill && backfill.start) {
+          log(`Requesting backfill - start: ${backfill.start.format()} end: ${backfill.end.format()}`);
+          pending.push({ type: 'Backfill', date: backfill.start.valueOf(), endDate: backfill.end.valueOf() });
+        } else if (backfill) {
+          log(`Not requesting backfill - ${backfill.skip}`);
         }
 
         _.each(pending, (msg) => {
@@ -1269,14 +1381,30 @@ module.exports = async (options, storage, client, fakeMeter) => {
         processBatteryStatus(m.data);
       } else if (m.msg === 'version') {
         txFirmware = m.data.firmwareVersion;
+        if (m.data.sessionLengthSeconds > 0) {
+          txSessionLengthSeconds = m.data.sessionLengthSeconds;
+        }
         log('Version message:\n%O', m.data);
       } else if (m.msg === 'sawTransmitter') {
         // increment failed reads counter so we know how many
         // times we saw the transmitter
-        txAddress = m.data.address;
         txFailedReads += 1;
       } else if (m.msg === 'backfillData') {
         processBackfillData(m.data);
+      } else if (m.msg === 'disconnect') {
+        log('Transmitter cycle complete');
+        if (worker?.endCycle) {
+          worker.endCycle(false);
+        }
+      } else if (m.msg === 'sensorKey') {
+        sensorKey = m.data;
+
+        await storage.lock();
+        await storage.setItem('sensorKey', m.data)
+          .catch((err) => {
+            error(`Unable to store sensorKey: ${err}`);
+          });
+        await storage.unlock();
       }
     });
 
@@ -1290,19 +1418,45 @@ module.exports = async (options, storage, client, fakeMeter) => {
         clearTimeout(timerObj);
       }
 
-      if (id && id !== txId && txId) {
-        removeBTDevices();
+      const now = Date.now();
+
+      const slotHint = displaySlot.slotFailureHint({
+        txId, displayType: currentDisplayType, failedReads: txFailedReads,
+      });
+      if (slotHint) {
+        error(slotHint);
       }
 
-      if (txFailedReads >= 2 && (Date.now() - lastSuccessfulRead) > 11 * 60000) {
+      if (rigHealth.shouldRebootRig({
+        txFailedReads, lastSuccessfulRead, now, rebootAfterMs: timing.rebootAfterMs,
+      })) {
         // Automatically reboot on the 2nd failed read
         rebootRig();
       }
 
+      const elapsedMs = now - lastSuccessfulRead;
+
+      // Time until the next 5-minute boundary since lastSuccessfulRead
+      const timeUntilNextRead = (FIVE_MINUTES - (elapsedMs % FIVE_MINUTES)) % FIVE_MINUTES;
+
+      // Start the worker timing.preWakeMs before the next read
+      let timeUntilTarget = timeUntilNextRead - timing.preWakeMs;
+
+      // Cannot wait until a time before now - nobody has invented a time machine
+      if (timeUntilTarget < 0) {
+        timeUntilTarget = 0;
+      }
+
+      const totalSeconds = Math.floor(timeUntilTarget / 1000);
+      const minutes = Math.floor(totalSeconds / 60);
+      const seconds = totalSeconds % 60;
+
+      log(`Starting new worker in ${minutes} minutes and ${seconds} seconds`);
+
       timerObj = setTimeout(() => {
         // Restart the worker after 1 minute
         listenToTransmitter(txId);
-      }, 1 * 60000);
+      }, timeUntilTarget);
     });
 
     timerObj = setTimeout(() => {
@@ -1317,13 +1471,17 @@ module.exports = async (options, storage, client, fakeMeter) => {
           error(`Unable to kill existing worker: ${err}`);
         }
       }
-    }, 6 * 60000);
+    }, RESTART_LISTEN_TIME);
   };
 
   const changeTxId = (value) => {
-    if (value.length !== 6) {
+    if ((value.length !== 6) && (value.length !== 4)) {
       error(`received invalid transmitter id of ${value}`);
     } else {
+      sensorKey = null;
+      storage.setItemSync('sensorKey', null);
+      lastSuccessfulRead = null;
+
       if (worker !== null) {
         // When worker exits, listenToTransmitter will
         // be scheduled
@@ -1342,6 +1500,7 @@ module.exports = async (options, storage, client, fakeMeter) => {
       log(`received id of ${value}`);
       txId = value;
       txFirmware = null;
+      txSessionLengthSeconds = null;
 
       calibration.clearCalibration(storage);
 
@@ -1349,7 +1508,9 @@ module.exports = async (options, storage, client, fakeMeter) => {
     }
   };
 
-  const g6Txmitter = () => (txId.substr(0, 1) === '8');
+  const g7Txmitter = () => (txId.length < 6);
+
+  const g6Txmitter = () => (!g7Txmitter() && (txId.substr(0, 1) === '8'));
 
   // Create an object that can be used
   // to interact with the transmitter.
@@ -1374,7 +1535,7 @@ module.exports = async (options, storage, client, fakeMeter) => {
           error(`Unable to get glucoseHist storage item: ${err}`);
         });
 
-      return glucoseHist.map(sgv => ({ readDate: sgv.readDateMills, glucose: sgv.glucose }));
+      return glucoseHist.map((sgv) => ({ readDate: sgv.readDateMills, glucose: sgv.glucose }));
     },
 
     // provide the most recent Txmitter calibration
@@ -1396,6 +1557,11 @@ module.exports = async (options, storage, client, fakeMeter) => {
 
     // Start a sensor session at time
     startSensorTime: (startTime, reason) => {
+      if (!sensorSession.canStartSession(txId)) {
+        // G7 (starts itself) or no transmitter id yet
+        debug(`Not starting a session for transmitter ${txId}`);
+        return;
+      }
       if (g6Txmitter()) {
         xDripAPS.postAnnouncement('G6 Start Unsupported by NS');
       } else {
@@ -1480,6 +1646,11 @@ module.exports = async (options, storage, client, fakeMeter) => {
       client.txId(value);
     },
 
+    setSensorAddr: (value) => {
+      // eslint-disable-next-line no-param-reassign
+      options.sensor_address = value;
+    },
+
     checkSensorSession: async (sensorInsert, sensorStop, bgChecks, sgv) => {
       checkSensorSession(sensorInsert, sensorStop, bgChecks, sgv);
     },
@@ -1490,7 +1661,7 @@ module.exports = async (options, storage, client, fakeMeter) => {
       return inSensorSession(sgv);
     },
 
-    sgvGaps: rigSGVs => sgvGaps(rigSGVs),
+    sgvGaps: (rigSGVs) => sgvGaps(rigSGVs),
 
     getUnfiltered: async (valueTime) => {
       const rigSGVs = await storage.getArray('glucoseHist')
@@ -1507,9 +1678,10 @@ module.exports = async (options, storage, client, fakeMeter) => {
 
   // Read the current stored transmitter value
   txId = await storage.getItem('id');
+  sensorKey = await storage.getItem('sensorKey');
 
   // Start the transmitter loop task
-  listenToTransmitter(txId);
+  listenToTransmitter(txId, sensorKey);
 
   return transmitterIO;
 };

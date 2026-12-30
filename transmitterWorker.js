@@ -8,50 +8,82 @@ const debug = Debug('transmitterWorker:debug');
 
 const Transmitter = require('xdrip-js');
 
-const id = process.argv[2];
-const altBtChannel = parseInt(process.argv[3], 10);
-
-/* eslint-disable-next-line no-unused-vars */
-const getMessages = () => new Promise((resolve, reject) => {
-  process.on('message', (messages) => {
-    resolve(messages);
+function startTransmitterWorker({
+  id,
+  key,
+  macAddress,
+  displayType,
+  sensorAddress,
+  send,
+  onMessage,
+  autoStart = true,
+}) {
+  const getMessages = () => new Promise((resolve) => {
+    const handler = (messages) => {
+      // The in-process channel delivers the getMessages request on the same
+      // emitter that carries the reply. Ignore that echo and wait for the array.
+      if (!Array.isArray(messages)) {
+        return;
+      }
+      onMessage.removeListener('message', handler);
+      resolve(messages);
+    };
+    onMessage.on('message', handler);
+    send({ msg: 'getMessages' });
   });
-  // TODO: consider adding a timeout here, with resolve([]), or reject
-  process.send({ msg: 'getMessages' });
-});
 
-const btChannel = altBtChannel ? 'alternate' : 'standard';
+  log(`kicking off using ${displayType} Bluetooth channel`);
 
-log(`kicking off using ${btChannel} Bluetooth channel`);
+  const transmitter = new Transmitter(id, getMessages, key, macAddress, {
+    displayType,
+    sensorAddress,
+    // no saved key => next connection is a first G7 pairing; pre-warm the crypto
+    warmUp: !key,
+    // false lets the caller start() scanning for this wake window
+    autoStart,
+  });
 
-const transmitter = new Transmitter(id, getMessages, altBtChannel);
+  const forward = (msg) => (data) => send({ msg, data });
 
-transmitter.on('glucose', (glucose) => {
-  process.send({ msg: 'glucose', data: glucose });
-});
+  transmitter.on('glucose', forward('glucose'));
+  transmitter.on('messageProcessed', forward('messageProcessed'));
+  transmitter.on('calibrationData', forward('calibrationData'));
+  transmitter.on('batteryStatus', forward('batteryStatus'));
+  transmitter.on('version', forward('version'));
+  transmitter.on('sawTransmitter', forward('sawTransmitter'));
+  transmitter.on('backfillData', forward('backfillData'));
+  transmitter.on('sensorKey', forward('sensorKey'));
+  transmitter.on('disconnect', () => send({ msg: 'disconnect' }));
 
-transmitter.on('messageProcessed', (data) => {
-  process.send({ msg: 'messageProcessed', data });
-});
+  return transmitter;
+}
 
-transmitter.on('calibrationData', (data) => {
-  process.send({ msg: 'calibrationData', data });
-});
+// Child-process entry point
+if (require.main === module) {
+  const id = process.argv[2];
 
-transmitter.on('batteryStatus', (data) => {
-  process.send({ msg: 'batteryStatus', data });
-});
+  let key = process.argv[3]?.trim() || null;
+  if (key?.length === 0) {
+    key = null;
+  }
 
-transmitter.on('version', (data) => {
-  process.send({ msg: 'version', data });
-});
+  const macAddress = process.argv[4]?.trim() || null;
 
-transmitter.on('sawTransmitter', (data) => {
-  process.send({ msg: 'sawTransmitter', data });
-});
+  // G7 sensor slot (1 medical, 2 phone, 3 watch), chosen by transmitterIO
+  const displayType = parseInt(process.argv[5], 10) || null;
 
-transmitter.on('backfillData', (data) => {
-  process.send({ msg: 'backfillData', data });
-});
+  // Only connect to this sensor address, if given (never pair with other people's sensors nearby)
+  const sensorAddress = process.argv[6]?.trim() || null;
 
-transmitter.on('disconnect', process.exit);
+  startTransmitterWorker({
+    id,
+    key,
+    macAddress,
+    displayType,
+    sensorAddress,
+    send: (m) => process.send(m),
+    onMessage: process,
+  });
+}
+
+module.exports = { startTransmitterWorker };
